@@ -10,6 +10,6 @@ COPY . .
 
 EXPOSE 5000
 
-# 2 workers is plenty for a hobby app; long timeout because the NOAA
-# forecast fetch at startup can be slow
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--timeout", "120", "app:app"]
+# One worker, because the fetched forecast is kept in memory and a second
+# worker wouldn't see it. Long timeout since the THREDDS request can be slow.
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", "--threads", "4", "--timeout", "120", "app:app"]

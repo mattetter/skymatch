@@ -114,8 +114,8 @@
 </head>
 <body>
     <header>
-        <h1>☁️ SkyMatch</h1>
-        <p>Match today's weather to previous flying conditions</p>
+        <h1>SkyMatch</h1>
+        <p>Find past days with a similar atmosphere over Denver, and see how they flew.</p>
     </header>
 
     <main>
@@ -124,7 +124,7 @@
             <select id="dateSelect">
                 <option value="">Loading dates...</option>
             </select>
-            <button id="forecastBtn">Today's Forecast</button>
+            <button id="forecastBtn">Latest forecast</button>
         </section>
 
         <section>
@@ -197,7 +197,7 @@
             document.getElementById('dateSelect').value = '';
             
             const loading = document.getElementById('skewt-loading');
-            loading.textContent = 'Fetching current forecast from NOAA...';
+            loading.textContent = 'Fetching GFS forecast...';
             loading.style.display = 'block';
             document.getElementById('skewt-image').style.display = 'none';
             

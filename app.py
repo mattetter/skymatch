@@ -1,7 +1,7 @@
 from flask import Flask, render_template, jsonify
 import pandas as pd
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -17,19 +17,26 @@ import os
 
 app = Flask(__name__)
 
-# Hardcoded defaults (no longer configurable via UI)
-DEFAULTS = {
-    'weights': {
-        'temperature': 1.5,
-        'dewpoint': 1.0,
-        'u_wind': 0.8,
-        'v_wind': 0.8
-    },
-    'max_pressure': 400
+# How much each variable counts toward the similarity score
+WEIGHTS = {
+    'temperature': 1.5,
+    'dewpoint': 1.0,
+    'u_wind': 0.8,
+    'v_wind': 0.8
 }
 
-# Standard pressure levels for comparison
+# Pressure levels to compare on (hPa). Anything below ground on a given day
+# gets dropped, so in practice Denver comparisons start around 825 or 800.
 STANDARD_LEVELS = [1000, 975, 950, 925, 900, 875, 850, 825, 800, 775, 750, 700, 650, 600, 550, 500, 450, 400]
+
+# Denver is 1609 m (5,280 ft). ERA5 and GFS still report levels like 1000 hPa
+# here, but those are extrapolated underground and shouldn't be compared.
+GROUND_ELEVATION_M = 1609
+
+# The historical ERA5 soundings are all from 12:00 UTC (5 or 6 AM in Denver),
+# so the forecast is pulled for 12:00 UTC too. Comparing a morning sounding
+# to an afternoon one would mostly measure the daily heating cycle.
+SOUNDING_HOUR_UTC = 12
 
 # Load data on startup
 data_dir = os.path.dirname(os.path.abspath(__file__))
@@ -43,12 +50,18 @@ current_forecast = None
 
 
 def fetch_current_forecast():
-    """Fetch today's GFS forecast for Denver and convert to match historical format"""
-    print("Fetching current forecast from NOAA...")
-    
+    """Fetch the GFS forecast for Denver at the next 12:00 UTC and convert it
+    to the same format as the historical soundings."""
     latitude = 39.74
     longitude = -104.99
-    
+
+    # Next 12:00 UTC: this morning if it hasn't happened yet, otherwise tomorrow
+    now = datetime.now(timezone.utc)
+    valid_time = now.replace(hour=SOUNDING_HOUR_UTC, minute=0, second=0, microsecond=0)
+    if valid_time < now:
+        valid_time += timedelta(days=1)
+    print(f"Fetching GFS forecast for {valid_time:%Y-%m-%d %H:%M} UTC...")
+
     try:
         catalog_url = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
         catalog = TDSCatalog(catalog_url)
@@ -56,7 +69,7 @@ def fetch_current_forecast():
         ncss = latest_ds.subset()
         
         query = ncss.query()
-        query.lonlat_point(longitude, latitude).accept('csv')
+        query.lonlat_point(longitude, latitude).time(valid_time).accept('csv')
         query.variables('Geopotential_height_isobaric',
                         'Temperature_isobaric',
                         'Relative_humidity_isobaric',
@@ -86,7 +99,7 @@ def fetch_current_forecast():
         df['dewpoint_K'] = dewpoint_k.to('kelvin').magnitude
         
         df_converted = pd.DataFrame({
-            'date': pd.Timestamp.now(),
+            'date': pd.Timestamp(valid_time).tz_convert(None),
             'pressure': df['pressure_Pa'] / 100,
             'height': df['height_m'],
             'temperature': df['temperature_K'] - 273.15,
@@ -101,28 +114,34 @@ def fetch_current_forecast():
             (df_converted['pressure'] >= 400)
         ].reset_index(drop=True)
         
-        print(f"✅ Forecast fetched successfully ({len(df_converted)} levels)")
+        print(f"Got {len(df_converted)} forecast levels")
         return df_converted
         
     except Exception as e:
-        print(f"❌ Error fetching forecast: {e}")
+        print(f"Error fetching forecast: {e}")
         return None
 
 
-def interpolate_to_standard_levels(data, levels=None):
-    """Interpolate sounding data to standard pressure levels"""
-    if levels is None:
-        levels = STANDARD_LEVELS
+def above_ground(data):
+    """Drop levels that are below Denver's ground elevation"""
+    return data[data['height'] >= GROUND_ELEVATION_M]
+
+
+def interpolate_to_standard_levels(data, levels=STANDARD_LEVELS):
+    """Interpolate sounding data onto standard pressure levels.
+    Levels outside the data's range (e.g. underground) come back as NaN
+    instead of being extrapolated."""
+    data = above_ground(data)
     result = {'pressure': levels}
-    
+
     for var in ['temperature', 'dewpoint', 'u_wind', 'v_wind']:
         valid = ~np.isnan(data[var].values)
         if valid.sum() < 2:
             return None
         p_valid = data['pressure'].values[valid]
         var_valid = data[var].values[valid]
-        f = interp1d(p_valid, var_valid, kind='linear', 
-                     bounds_error=False, fill_value='extrapolate')
+        f = interp1d(p_valid, var_valid, kind='linear',
+                     bounds_error=False, fill_value=np.nan)
         result[var] = f(levels)
     
     return pd.DataFrame(result)
@@ -143,21 +162,21 @@ def calculate_similarity(date1, date2, is_forecast1=False, is_forecast2=False):
     if day1 is None or day2 is None or len(day1) == 0 or len(day2) == 0:
         return float('inf')
     
-    levels_to_use = [p for p in STANDARD_LEVELS if p >= DEFAULTS['max_pressure']]
-    
-    day1_std = interpolate_to_standard_levels(day1, levels_to_use)
-    day2_std = interpolate_to_standard_levels(day2, levels_to_use)
-    
+    day1_std = interpolate_to_standard_levels(day1)
+    day2_std = interpolate_to_standard_levels(day2)
+
     if day1_std is None or day2_std is None:
         return float('inf')
-    
+
+    # Weighted RMS difference, using only levels that are above ground on both days
     total_distance = 0
-    for var, weight in DEFAULTS['weights'].items():
-        if weight > 0:
-            diff = day1_std[var].values - day2_std[var].values
-            distance = np.sqrt(np.mean(diff**2))
-            total_distance += distance * weight
-    
+    for var, weight in WEIGHTS.items():
+        diff = day1_std[var].values - day2_std[var].values
+        diff = diff[~np.isnan(diff)]
+        if len(diff) < 3:
+            return float('inf')
+        total_distance += np.sqrt(np.mean(diff**2)) * weight
+
     return total_distance
 
 
@@ -223,79 +242,60 @@ def build_match_result(matches):
     return result
 
 
-def add_altitude_annotations(skew, day_data):
-    """Add altitude annotations at key pressure levels"""
-    altitude_markers = [(850, '5,000 ft'), (700, '10,000 ft'), (550, '15,000 ft')]
-    for p_level, label in altitude_markers:
+def plot_sounding(fig, position, data, title):
+    """Draw one Skew-T panel (temperature, dewpoint, wind barbs)"""
+    data = above_ground(data)
+    p = data['pressure'].values * units.hPa
+    T = data['temperature'].values * units.degC
+    Td = data['dewpoint'].values * units.degC
+    u = data['u_wind'].values * units('m/s')
+    v = data['v_wind'].values * units('m/s')
+
+    skew = SkewT(fig=fig, subplot=(1, 2, position), aspect=150)
+    skew.plot(p, T, 'r', linewidth=2, label='Temperature')
+    skew.plot(p, Td, 'g', linewidth=2, label='Dewpoint')
+    skew.plot_barbs(p[::2], u[::2], v[::2])
+    skew.ax.set_ylim(850, 400)
+    skew.ax.set_xlim(-30, 40)
+    skew.ax.set_xlabel('Temperature (°C)')
+    skew.ax.set_ylabel('Pressure (hPa)')
+    skew.ax.legend(loc='upper left')
+    skew.ax.set_title(title, fontsize=12, fontweight='bold')
+
+    # Rough altitudes (MSL) so pilots don't have to think in hPa
+    for p_level, label in [(700, '10,000 ft'), (600, '14,000 ft'), (500, '18,000 ft')]:
         skew.ax.text(1.02, p_level, label, fontsize=8, va='center', ha='left',
-                    color='darkgray', transform=skew.ax.get_yaxis_transform(),
-                    bbox=dict(boxstyle='round,pad=0.3', 
-                    facecolor='white', alpha=0.7, edgecolor='none'))
+                     color='darkgray', transform=skew.ax.get_yaxis_transform())
+    return skew
 
 
 def create_comparison_plot(target_date, match_date, is_forecast=False):
-    """Create side-by-side Skew-T comparison plot"""
+    """Create side-by-side Skew-T comparison plot, returned as base64 PNG"""
     if is_forecast:
         target_data = current_forecast.copy()
-        target_label = "Today's Forecast"
+        target_label = f"Forecast: {target_data['date'].iloc[0]:%Y-%m-%d} 12Z"
     else:
         target_data = soundings[soundings['date'].dt.date == pd.Timestamp(target_date).date()].copy()
         target_label = f'Target: {target_date}'
-    
+
     match_data = soundings[soundings['date'].dt.date == pd.Timestamp(match_date).date()].copy()
-    
+
     if target_data is None or len(target_data) == 0 or len(match_data) == 0:
         return None
-    
+
     similarity = calculate_similarity(target_date, match_date, is_forecast1=is_forecast, is_forecast2=False)
-    
-    fig = plt.figure(figsize=(14, 8))
-    
-    # LEFT: Target date
-    skew1 = SkewT(fig=fig, subplot=(1, 2, 1))
-    p1 = target_data['pressure'].values * units.hPa
-    T1 = target_data['temperature'].values * units.degC
-    Td1 = target_data['dewpoint'].values * units.degC
-    u1 = target_data['u_wind'].values * units('m/s')
-    v1 = target_data['v_wind'].values * units('m/s')
-    
-    skew1.plot(p1, T1, 'r', linewidth=2, label='Temperature')
-    skew1.plot(p1, Td1, 'g', linewidth=2, label='Dewpoint')
-    skew1.plot_barbs(p1[::3], u1[::3], v1[::3])
-    skew1.ax.set_ylim(1000, 400)
-    skew1.ax.set_xlim(-30, 40)
-    add_altitude_annotations(skew1, target_data)
-    skew1.ax.legend(loc='upper left')
-    skew1.ax.set_title(target_label, fontsize=12, fontweight='bold')
-    
-    # RIGHT: Match date
-    skew2 = SkewT(fig=fig, subplot=(1, 2, 2))
-    p2 = match_data['pressure'].values * units.hPa
-    T2 = match_data['temperature'].values * units.degC
-    Td2 = match_data['dewpoint'].values * units.degC
-    u2 = match_data['u_wind'].values * units('m/s')
-    v2 = match_data['v_wind'].values * units('m/s')
-    
-    skew2.plot(p2, T2, 'r', linewidth=2, label='Temperature')
-    skew2.plot(p2, Td2, 'g', linewidth=2, label='Dewpoint')
-    skew2.plot_barbs(p2[::3], u2[::3], v2[::3])
-    skew2.ax.set_ylim(1000, 400)
-    skew2.ax.set_yticklabels([])
-    skew2.ax.set_ylabel('')
-    skew2.ax.set_xlim(-30, 40)
-    add_altitude_annotations(skew2, match_data)
-    skew2.ax.legend(loc='upper left')
-    skew2.ax.set_title(f'Match: {match_date} (Score: {similarity:.1f})', fontsize=12, fontweight='bold')
-    
+
+    fig = plt.figure(figsize=(14, 6))
+    plot_sounding(fig, 1, target_data, target_label)
+    right = plot_sounding(fig, 2, match_data, f'Match: {match_date} (score {similarity:.1f})')
+    right.ax.set_yticklabels([])
+    right.ax.set_ylabel('')
     plt.tight_layout()
-    
+
     buf = BytesIO()
     plt.savefig(buf, format='png', dpi=100, bbox_inches='tight')
-    buf.seek(0)
-    img_base64 = base64.b64encode(buf.read()).decode('utf-8')
     plt.close(fig)
-    
-    return img_base64
+    return base64.b64encode(buf.getvalue()).decode('utf-8')
 
 
 # Routes
